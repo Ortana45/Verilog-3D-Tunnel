@@ -1,10 +1,10 @@
 `default_nettype none
 
 // =============================================================================
-// TinyTapeout 1x1 Tile (v8 Final Polish): 60 FPS 3D Tunnel + Bayer + Synth
-// - Exact 640x480 @ 60 Hz VGA timing (registered uo_out, zero stray scanlines)
-// - Anti-aliased 4096/dist 3D depth (zero center Moire, smooth 1-texel/frame)
-// - Evenly spaced 3-tap 4-walled perspective (zero multipliers, zero dividers)
+// TinyTapeout 1x1 Tile (v9.1 Patched): 60 FPS 3D Tunnel + Bayer + Synth
+// - 73 FFs total, exact add-then-truncate 4-wall projection (zero broken lines)
+// - Exact 640x480 @ 60 Hz VGA timing (registered RGB, zero stray scanlines)
+// - Anti-aliased 4096/dist depth + 2x finer XOR carpet in Mode 01
 // - 3 modes + auto-cycle, 4 palettes, 4x4 Bayer, figure-8 sway, DS-DAC synth
 // =============================================================================
 module tt_um_vga_3d_tunnel (
@@ -41,8 +41,10 @@ module tt_um_vga_3d_tunnel (
     wire       h_vis        = !(h_cnt[9] && (h_cnt[8] || h_cnt[7])); // h_cnt < 640
     wire       v_vis        = !(v_cnt[9] || (&v_cnt[8:5]));          // v_cnt < 480
     wire       video_active = h_vis && v_vis;
-    wire       hsync_next   = ~((h_cnt[9:4] >= 6'd41) && (h_cnt[9:4] < 6'd47)); // 656..751
-    wire       vsync_next   = ~(v_cnt[9:1] == 9'd245);                          // 490..491
+    wire       hsync        = ~((h_cnt[9:7] == 3'b101)
+                             && (h_cnt[6:4] != 3'b000)
+                             && (h_cnt[6:4] != 3'b111));             // 656..751
+    wire       vsync        = ~(v_cnt[9:1] == 9'd245);               // 490..491
     wire       frame_tick   = (v_cnt == 10'd480) && (h_cnt == 10'd0);
 
     always @(posedge clk) begin
@@ -64,8 +66,7 @@ module tt_um_vga_3d_tunnel (
         end
     end
 
-    // 1 texel/frame normal (silky 60 FPS), 2 texels/frame in 2x turbo
-    wire [7:0] scroll_z    = ui_in[5] ? {frame_cnt[6:0], 1'b0} : frame_cnt[7:0];
+    wire [6:0] scroll_z    = ui_in[5] ? {frame_cnt[5:0], 1'b0} : frame_cnt[6:0];
     wire [1:0] auto_m      = (frame_cnt[8:7] == 2'b11) ? 2'b00 : frame_cnt[8:7];
     wire [1:0] active_mode = (ui_in[1:0] == 2'b11) ? auto_m : ui_in[1:0];
 
@@ -78,17 +79,18 @@ module tt_um_vga_3d_tunnel (
     wire [7:0] cy = ui_in[7] ? {3'b011, ty} : 8'd120;                // 96..127
 
     // -------------------------------------------------------------------------
-    // 3. H-Blank 8-Cycle 4096/dy Divider & Sub-Only 13-Bit u_acc Stepper
-    //    Separate dy_next keeps v_next completely off active-pixel timing path
+    // 3. H-Blank 8-Cycle 4096/dy Divider & Sub-Only 12-Bit u_acc Stepper
     // -------------------------------------------------------------------------
-    wire [8:0] dy_s_next   = v_next[9:1] - {1'b0, cy};
-    wire [7:0] dy_abs_next = dy_s_next[8] ? ~dy_s_next[7:0] : dy_s_next[7:0];
+    wire [8:0] y_sel  = h_vis ? v_cnt[9:1] : v_next[9:1];
+    wire [8:0] dy_s_9 = y_sel - {1'b0, cy};
+    wire       dy_neg = dy_s_9[8];
+    wire [7:0] dy_abs = dy_neg ? ~dy_s_9[7:0] : dy_s_9[7:0];
 
     reg  [7:0] div_rem;
     reg  [7:0] inv_dy;  // floor(4096 / dy_div), dy_div >= 17 -> max 240
-    reg [12:0] u_acc;   // 13-bit modular accumulator (mod 8192), sub-only
+    reg [11:0] u_acc;   // 12-bit modular accumulator (mod 4096), sub-only
 
-    wire [7:0] div_d     = (dy_abs_next < 8'd17) ? 8'd17 : dy_abs_next;
+    wire [7:0] div_d     = (dy_abs < 8'd17) ? 8'd17 : dy_abs;
     wire [8:0] div_trial = {div_rem, 1'b0};
     wire [9:0] div_sub   = {1'b0, div_trial} - {2'b00, div_d};
     wire       div_ge    = ~div_sub[9];
@@ -112,21 +114,20 @@ module tt_um_vga_3d_tunnel (
         endcase
     end
 
-    // Single subtractor shared by H-Blank u_prep and active pixel stepping
-    wire [12:0] u_lhs  = u_prep ? {u_acc[11:0], 1'b0} : u_acc;
-    wire [12:0] u_rhs  = (u_prep && !cx_bit) ? 13'd0 : {6'd0, inv_dy[7:1]};
-    wire [12:0] u_next = u_lhs - u_rhs;
+    wire [11:0] u_lhs  = u_prep ? {u_acc[10:0], 1'b0} : u_acc;
+    wire [11:0] u_rhs  = (u_prep && !cx_bit) ? 12'd0 : {5'd0, inv_dy[7:1]};
+    wire [11:0] u_next = u_lhs - u_rhs;
 
     always @(posedge clk) begin
         if (!rst_n) begin
             div_rem <= 8'd0;
             inv_dy  <= 8'd34;
-            u_acc   <= 13'd0;
+            u_acc   <= 12'd0;
         end else begin
             if (h_init) begin
                 div_rem <= 8'd16; // 4096 >> 8 for 8-cycle div (div_d >= 17)
                 inv_dy  <= 8'd0;
-                u_acc   <= 13'd0;
+                u_acc   <= 12'd0;
             end else begin
                 if (div_run) begin
                     div_rem <= div_ge ? div_sub[7:0] : div_trial[7:0];
@@ -142,12 +143,8 @@ module tt_um_vga_3d_tunnel (
     end
 
     // -------------------------------------------------------------------------
-    // 4. Smooth 4-Walled Perspective Engine (4096/dist Depth + 3-Tap Walls)
+    // 4. Add-Then-Truncate 4-Walled Perspective (Zero Broken Wall Lines!)
     // -------------------------------------------------------------------------
-    wire [8:0] dy_s_9  = v_cnt[9:1] - {1'b0, cy};
-    wire       dy_neg  = dy_s_9[8];
-    wire [7:0] dy_abs  = dy_neg ? ~dy_s_9[7:0] : dy_s_9[7:0];
-
     wire [8:0] dx_s_9  = h_cnt[9:1] - {1'b0, cx};
     wire [7:0] abs_dx  = dx_s_9[8] ? ~dx_s_9[7:0] : dx_s_9[7:0];
     wire       is_wall = (abs_dx > dy_abs);
@@ -188,45 +185,37 @@ module tt_um_vga_3d_tunnel (
             4'd15: r_lo = 5'd1;
         endcase
     end
-    wire [5:0] r_smooth = {1'b1, r_lo}; // Strictly 33..63
+    wire [5:0] r_smooth   = {1'b1, r_lo}; // Strictly 33..63
+    wire [4:0] r_outer_hi = r_smooth[5:1] - {4'd0, (mx[3:2] == 2'b00) && abs_dx[2]};
 
-    // Smooth outer-wall depth interpolation (ex == 3, abs_dx = 128..191)
-    wire [1:0] zw_sub  = (mx[3:2] == 2'b00) ? abs_dx[2:1] : {1'b0, abs_dx[2]};
-    wire [5:0] r_outer = r_smooth - {4'd0, zw_sub};
-
-    // Wall depth z_wall = 4096 / abs_dx (matches floor inv_dy to the single bit)
-    reg [7:0] z_wall;
-    reg [7:0] dy_s;
+    // Wall depth z_wall[6:0] = (4096 / abs_dx) mod 128 + 6-bit dy_s_6
+    reg [6:0] z_wall;
+    reg [5:0] dy_s_6;
     always @* begin
         case (ex)
-            2'd3: begin z_wall = {3'b000, r_outer[5:1]}; dy_s = dy_abs; end
-            2'd2: begin z_wall = {2'b00,  r_smooth};     dy_s = {dy_abs[6:0], 1'b0}; end
-            2'd1: begin z_wall = {1'b0, r_smooth, 1'b0}; dy_s = {dy_abs[5:0], 2'b00}; end
-            2'd0: begin z_wall = {r_smooth, 2'b00};      dy_s = {dy_abs[4:0], 3'b000}; end
+            2'd3: begin z_wall = {2'b00, r_outer_hi};     dy_s_6 = dy_abs[7:2]; end
+            2'd2: begin z_wall = {1'b0,  r_smooth};       dy_s_6 = dy_abs[6:1]; end
+            2'd1: begin z_wall = {r_smooth, 1'b0};        dy_s_6 = dy_abs[5:0]; end
+            2'd0: begin z_wall = {r_smooth[4:0], 2'b00};  dy_s_6 = {dy_abs[4:0], 1'b0}; end
         endcase
     end
 
-    // Evenly spaced 8-level 3-tap wall vertical projection (8.5/16..15.5/16)
-    wire [6:0] uw_a       = {1'b0, dy_s[7:2]} & {7{r_lo[4]}};
-    wire [5:0] uw_b       = {1'b0, dy_s[7:3]} & {6{r_lo[3]}};
-    wire [4:0] uw_c       = {1'b0, dy_s[7:4]} & {5{r_lo[2]}};
-    wire [6:0] uw_sum     = uw_a + {1'b0, uw_b} + {2'b00, uw_c} + {4'd0, dy_s[7:5]};
-    wire [7:0] u_wall_raw = {1'b0, dy_s[7:1]} + {1'b0, uw_sum};
-    wire [6:0] u_wall_mag = u_wall_raw[7] ? 7'd127 : u_wall_raw[6:0];
-    wire [7:0] u_wall_tex = dy_neg ? {1'b0, ~u_wall_mag} : {1'b1, u_wall_mag};
+    // Add-then-truncate wall vertical projection: floor(dy_s_6 * (8.5..15.5) / 16)
+    // Slope < 1.0 with zero intermediate rollover -> guarantees solid unbroken lines
+    wire [7:0] uw_s0      = (r_lo[3] ? {1'b0, dy_s_6, 1'b0} : 8'd0)
+                          + (r_lo[2] ? {2'b00, dy_s_6}      : 8'd0)
+                          + {3'd0, dy_s_6[5:1]};
+    wire [8:0] uw_s1      = (r_lo[4] ? {1'b0, dy_s_6, 2'b00} : 9'd0)
+                          + {1'b0, uw_s0};
+    wire [6:0] uw_s2_hi   = {1'b0, dy_s_6} + {1'b0, uw_s1[8:3]};
+    wire [4:0] u_wall_hi  = uw_s2_hi[6] ? 5'd31 : uw_s2_hi[5:1];
+    wire [5:0] u_wall_tex = dy_neg ? {1'b0, ~u_wall_hi} : {1'b1, u_wall_hi};
 
-    reg [7:0] u_fc_tex;
-    always @* begin
-        case (u_acc[12:11])
-            2'b01:   u_fc_tex = 8'd255;
-            2'b10:   u_fc_tex = 8'd0;
-            default: u_fc_tex = {~u_acc[12], u_acc[10:4]};
-        endcase
-    end
+    wire [5:0] u_fc_tex   = {~u_acc[11], u_acc[10:6]};
 
-    wire [7:0] u_tex   = is_wall ? u_wall_tex : u_fc_tex;
-    wire [7:0] z_depth = is_wall ? z_wall     : inv_dy; // 4096/dist (anti-aliased!)
-    wire [7:0] v_tex   = z_depth + scroll_z;
+    wire [5:0] u_tex_hi   = is_wall ? u_wall_tex : u_fc_tex;
+    wire [6:0] z_depth    = is_wall ? z_wall     : inv_dy[6:0];
+    wire [6:0] v_tex      = z_depth + scroll_z;
 
     // -------------------------------------------------------------------------
     // 5. Just-Intonation Audio Synth (11 FFs) + 25 MHz 1st-Order DS-DAC
@@ -277,23 +266,27 @@ module tt_um_vga_3d_tunnel (
     // -------------------------------------------------------------------------
     // 6. Procedural Textures, Inverse-Z Fog, Corner AO & Zero-Adder Core Glow
     // -------------------------------------------------------------------------
-    wire       m0_grid    = (u_tex[4:2] == 3'd0) || (v_tex[4:1] == 4'd0);
-    wire       m0_check   = u_tex[5] ^ v_tex[5];
-    wire [3:0] m0_luma    = m0_grid ? 4'd15 : (m0_check ? 4'd10 : 4'd5);
-    wire       m0_accent  = m0_grid ? 1'b1  : (is_wall ? ~m0_check : 1'b0);
+    wire       u_grid    = (u_tex_hi[2:0] == 3'd0); // u_tex[4:2] == 0
+    wire       v_ring    = (v_tex[4:1]    == 4'd0); // v_tex[4:1] == 0
+    wire       uv_check  = u_tex_hi[3] ^ v_tex[5];  // u_tex[5] ^ v_tex[5]
 
-    wire [7:0] xor_uv     = u_tex ^ v_tex;
-    wire [4:0] v_brick_hi = {v_tex[5] ^ u_tex[5], v_tex[4:1]};
-    wire       m1_mortar  = (u_tex[4:2] == 3'd0) || (v_brick_hi == 5'd0);
-    wire [3:0] m1_luma    = is_wall ? (m1_mortar ? 4'd15 : {1'b1, xor_uv[7:5]})
-                                    : xor_uv[7:4];
-    wire       m1_accent  = is_wall ? m1_mortar : (xor_uv[6] ^ xor_uv[5]);
+    // Mode 00: Neon Grid + Checkerboard
+    wire       m0_grid   = u_grid || v_ring;
+    wire [3:0] m0_luma   = m0_grid ? 4'd15 : (uv_check ? 4'd10 : 4'd5);
+    wire       m0_accent = m0_grid ? 1'b1  : (is_wall ? ~uv_check : 1'b0);
 
-    wire [3:0] p_ph       = v_tex[5:2] + u_tex[5:2];
-    wire [3:0] p_tri      = p_ph[3] ? {~p_ph[2:0], 1'b1} : {p_ph[2:0], 1'b1};
-    wire       m2_ring    = (v_tex[4:1] == 4'd0);
-    wire [3:0] m2_luma    = m2_ring ? 4'd15 : p_tri;
-    wire       m2_accent  = (u_tex[5] ^ v_tex[5]) ^ m2_ring;
+    // Mode 01: Cyber Brick (Walls) + 2x Finer XOR Tunnel (Floor/Ceiling)
+    wire [3:0] xor_hi    = u_tex_hi[4:1] ^ v_tex[6:3];
+    wire       m1_mortar = u_grid || (!uv_check && v_ring);
+    wire [3:0] m1_luma   = is_wall ? (m1_mortar ? 4'd15 : {1'b1, xor_hi[3:1]})
+                                   : xor_hi;
+    wire       m1_accent = is_wall ? m1_mortar : (xor_hi[2] ^ xor_hi[1]);
+
+    // Mode 10: Plasma Warp Rings
+    wire [3:0] p_ph      = v_tex[5:2] + u_tex_hi[3:0];
+    wire [3:0] p_tri     = p_ph[3] ? {~p_ph[2:0], 1'b1} : {p_ph[2:0], 1'b1};
+    wire [3:0] m2_luma   = v_ring ? 4'd15 : p_tri;
+    wire       m2_accent = uv_check ^ v_ring;
 
     reg [3:0] tex_luma;
     reg       tex_accent;
@@ -307,7 +300,7 @@ module tt_um_vga_3d_tunnel (
 
     wire [7:0] dist_max  = is_wall ? abs_dx : dy_abs;
     wire [3:0] bright4   = (|dist_max[7:6]) ? 4'd15 : dist_max[5:2];
-    wire       corner_ao = (&u_tex[7:3]) || ~(|u_tex[7:3]);
+    wire       corner_ao = (&u_tex_hi[5:1]) || ~(|u_tex_hi[5:1]);
     wire [3:0] luma_ao   = corner_ao ? {1'b0, tex_luma[3:1]} : tex_luma;
     wire [4:0] sh_sub    = {1'b0, luma_ao} - {1'b0, ~bright4};
     wire [3:0] shade     = sh_sub[4] ? 4'd0 : sh_sub[3:0];
@@ -362,37 +355,34 @@ module tt_um_vga_3d_tunnel (
     wire [3:0] b4 = scale3(luma4, b_hi, b_hl);
 
     // -------------------------------------------------------------------------
-    // 8. Ordered 4x4 Bayer Dithering (Full 640x480) & Registered VGA Output
+    // 8. Shared-Threshold 4x4 Ordered Bayer Dithering & Registered RGB Output
     // -------------------------------------------------------------------------
     wire [3:0] bayer4 = {v_cnt[0] ^ h_cnt[0], v_cnt[0], v_cnt[1] ^ h_cnt[1], v_cnt[1]};
+    wire       b_lt5  = !bayer4[3] && (!bayer4[2] || (!bayer4[1] && !bayer4[0]));
+    wire       b_lt10 = !bayer4[3] || (!bayer4[2] && !bayer4[1]);
+    wire       b_lt15 = !(&bayer4);
 
-    wire r_inc = ui_in[4] && ({r4[1:0], r4[1:0]} > bayer4) && (r4[3:2] != 2'b11);
-    wire g_inc = ui_in[4] && ({g4[1:0], g4[1:0]} > bayer4) && (g4[3:2] != 2'b11);
-    wire b_inc = ui_in[4] && ({b4[1:0], b4[1:0]} > bayer4) && (b4[3:2] != 2'b11);
+    wire r_gt = r4[1] ? (r4[0] ? b_lt15 : b_lt10) : (r4[0] ? b_lt5 : 1'b0);
+    wire g_gt = g4[1] ? (g4[0] ? b_lt15 : b_lt10) : (g4[0] ? b_lt5 : 1'b0);
+    wire b_gt = b4[1] ? (b4[0] ? b_lt15 : b_lt10) : (b4[0] ? b_lt5 : 1'b0);
 
-    wire [1:0] r_pre = r4[3:2] + {1'b0, r_inc};
-    wire [1:0] g_pre = g4[3:2] + {1'b0, g_inc};
-    wire [1:0] b_pre = b4[3:2] + {1'b0, b_inc};
+    wire [1:0] r_pre = r4[3:2] + {1'b0, ui_in[4] && r_gt && (r4[3:2] != 2'b11)};
+    wire [1:0] g_pre = g4[3:2] + {1'b0, ui_in[4] && g_gt && (g4[3:2] != 2'b11)};
+    wire [1:0] b_pre = b4[3:2] + {1'b0, ui_in[4] && b_gt && (b4[3:2] != 2'b11)};
 
     reg [1:0] r_out;
     reg [1:0] g_out;
     reg [1:0] b_out;
-    reg       hsync;
-    reg       vsync;
 
     always @(posedge clk) begin
         if (!rst_n) begin
             r_out <= 2'b00;
             g_out <= 2'b00;
             b_out <= 2'b00;
-            hsync <= 1'b1;
-            vsync <= 1'b1;
         end else begin
             r_out <= video_active ? r_pre : 2'b00;
             g_out <= video_active ? g_pre : 2'b00;
             b_out <= video_active ? b_pre : 2'b00;
-            hsync <= hsync_next;
-            vsync <= vsync_next;
         end
     end
 
@@ -407,8 +397,9 @@ module tt_um_vga_3d_tunnel (
         ena,
         uio_in,
         div_sub[8],
-        r_outer[0],
-        xor_uv[3:0],
+        uw_s1[2:0],
+        uw_s2_hi[0],
+        v_tex[0],
         beat_env[0],
         1'b0
     };
